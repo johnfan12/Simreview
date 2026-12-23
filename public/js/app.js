@@ -1,6 +1,7 @@
 import { $, html, raw, t, getLang, setLang, fmtDate, fmtSize, toast, download, randomId } from './util.js';
 import { getSettings, saveSettings, DEFAULTS, listSubs, getSub, getFiles, createSub, deleteSub, clearAll } from './store.js';
 import { normalizeBase, listModels, chat, routeOf, thinkingParams, parseExtra } from './llm.js';
+import { runAgent, reasoningParams, newTrace, uncitedLinks, MAX_CALLS } from './agent.js';
 import { readUpload } from './extract.js';
 import { REVIEW_FIELDS, META_FIELDS, PERSONAS, STYLES, estimateTokens, tokenReport, stripThinking } from './prompts.js';
 import { bus, run, stop, forget, isActive, anyActive, liveText, newReviews } from './jobs.js';
@@ -18,7 +19,24 @@ const fmtTok = (n) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(n < 99950 ? 
 const PART = () => ({ main: t('正文', 'Main paper'), appendix: t('附录', 'Appendix'), supplement: t('补充材料', 'Supplement') });
 
 /** Focus and style a reviewer was given, e.g. "实验 · 严格挑剔". */
-const roleOf = (r) => [PERSONAS[r.persona], STYLES[r.style]].filter(Boolean).map((x) => t(x[0], x[1])).join(' · ');
+const roleOf = (r) => [PERSONAS[r.persona], STYLES[r.style]].filter(Boolean).map((x) => t(x[0], x[1])).concat(r.agent ? t('联网', 'Web') : []).join(' · ');
+
+/** What the agent did on the web. Queries are listed so that leaks are visible. */
+function traceSteps(trace) {
+  const link = (u) => (/^https?:\/\//i.test(u) ? html`<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>` : u);
+  const label = { search: t('搜索', 'Search'), open: t('打开网页', 'Open page'), find: t('页内查找', 'Find in page') };
+  return html`<ol class="steps">${trace.steps.map((s) => html`<li><b>${label[s.kind]}</b> ${s.detail.length ? s.detail.map((d, i) => html`${i > 0 && ' · '}${link(d)}`) : '…'}</li>`)}</ol>`;
+}
+function traceBlock(r) {
+  if (!r.trace) return '';
+  const { steps, sources, limited } = r.trace;
+  const odd = uncitedLinks(Object.values(r.fields || {}), sources);
+  return html`<details class="trace"><summary>${t('联网调用', 'Web calls')} ${steps.length}/${MAX_CALLS} · ${t(`${sources.length} 个来源`, `${sources.length} sources`)}</summary>
+    ${steps.length ? traceSteps(r.trace) : html`<p class="muted">${t('模型没有联网搜索。', 'The model did not search the web.')}</p>`}
+    ${sources.length > 0 && html`<ul class="sources">${sources.map((u) => html`<li><a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a></li>`)}</ul>`}</details>
+    ${limited && html`<p class="alert">${t('接口没有执行次数上限，程序在第 6 次调用时中断了搜索。最终意见没有用到搜索结果。', 'The API did not enforce the limit, so the search was stopped at the 6th call. The final answer does not use the search results.')}</p>`}
+    ${odd.length > 0 && html`<p class="alert">${t('以下链接没有出现在搜索来源中，请核实：', 'These links are not among the retrieved sources, please verify: ')}${odd.map((u, i) => html`${i > 0 && ', '}<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`)}</p>`}`;
+}
 
 /** Estimated size of the parsed paper against the token budget in settings. */
 function tokenPanel(counts, cfg) {
@@ -29,7 +47,7 @@ function tokenPanel(counts, cfg) {
       <b class="verdict">${r.over ? t('超出上限，会被截断', 'Over budget, will be cut') : t('未超出上限', 'Within budget')}</b></div>
     <div class="gauge" aria-hidden="true">${r.parts.map((p) => html`<i class="${p.key}" style="width:${((p.tokens / Math.max(r.total, r.budget)) * 100).toFixed(2)}%"></i>`)}</div>
     <div class="legend">${r.parts.map((p) => html`<span><i class="${p.key}"></i>${PART()[p.key]} ${fmtTok(p.tokens)}${p.kept < 100 && html` <b>${t('保留', 'keeps')} ${p.kept}%</b>`}</span>`)}</div>
-    <p class="help">${t(`审稿共需约 ${r.calls} 次调用，输入合计约 ${fmtTok(r.input)}，不含输出和思考。`, `The review takes about ${r.calls} calls with ${fmtTok(r.input)} input tokens in total, excluding output and thinking.`)}${cfg.vision && t(' 页面图像未计入。', ' Page images are not counted.')}
+    <p class="help">${t(`审稿共需约 ${r.calls} 次调用，输入合计约 ${fmtTok(r.input)}，不含输出和思考。`, `The review takes about ${r.calls} calls with ${fmtTok(r.input)} input tokens in total, excluding output and thinking.`)}${cfg.vision && t(' 页面图像未计入。', ' Page images are not counted.')}${cfg.method === 'agent' && t(' Agent 读取的网页内容另计。', ' Web content read by the agent is extra.')}
       ${t('上限在', 'The budget is set in ')}<a href="#/settings">${t('设置', 'settings')}</a>${t('中修改，应小于模型的上下文长度。', ' and should stay below the context length of your model.')}</p></div>`;
 }
 
@@ -114,6 +132,7 @@ function drawList() {
 function submitView() {
   document.title = `${t('投稿', 'Submit')} | SimReview`;
   const s = getSettings();
+  const agent = s.method === 'agent';
   const files = {};
   const slot = (key, label, accept, help, required) => html`<div class="field"><label for="f-${key}">${required && html`<span class="req">*</span>`}${label}</label>
     <p class="help">${help}</p><div class="drop"><input type="file" id="f-${key}" data-key="${key}" accept="${accept}"><div class="info" id="i-${key}"></div></div></div>`;
@@ -121,6 +140,7 @@ function submitView() {
     <p class="muted">${t('文件只在浏览器内解析和保存。', 'Files are parsed and stored inside this browser. ')}${ready(s)
       ? html`${t('审稿时，提取出的文本会发送给你配置的模型 API：', 'For the review, the extracted text is sent to the model API you configured: ')}<b>${hostOf(s)}</b> (${s.model}).`
       : html`<a href="#/settings">${t('请先配置模型 API', 'Configure a model API first')}</a>`}</p>
+    ${agent && html`<p class="alert">${t('联网 Agent 会根据论文内容自拟搜索词，经模型服务商发送给搜索引擎。提示词要求它不写入标题、方法名和原文，但无法完全保证。高度保密的稿件请改用标准审稿。', 'The web agent writes search queries based on your paper, which reach a search engine through the model provider. It is told to leave out the title, method name and quotes, but this cannot be guaranteed. Use the standard panel for highly confidential papers.')} <a href="#/settings">${t('修改', 'Change')}</a></p>`}
     <form id="sf" novalidate>
     ${slot('main', t('正文', 'Main paper'), '.pdf,.tex,.md,.txt', t('PDF（推荐）、LaTeX、Markdown 或纯文本。', 'PDF (recommended), LaTeX, Markdown or plain text.'), true)}
     ${slot('appendix', t('附录', 'Appendix'), '.pdf,.tex,.md,.txt', t('可选。正文 PDF 已包含附录时不用上传。', 'Optional. Skip it if the main PDF already contains the appendix.'))}
@@ -130,7 +150,7 @@ function submitView() {
     <div class="field"><label for="authors">Authors</label><input id="authors" name="authors" value="Anonymous"><p class="help">${t('只在页面显示，不会发给模型。正文里的作者信息不会自动移除。', 'Shown on the page only, never sent to the model. Author names inside the paper itself are not removed.')}</p></div>
     <div class="field"><label for="keywords">Keywords</label><input id="keywords" name="keywords" placeholder="${t('用逗号分隔', 'Comma separated')}"></div>
     <div class="field"><label for="abstract"><span class="req">*</span>Abstract</label><textarea id="abstract" name="abstract" rows="9" required></textarea><p class="help">${t('标题和摘要会从正文自动识别，请核对。', 'Title and abstract are detected from the paper. Please check them.')}</p></div>
-    <p class="muted">${s.reviewers} ${t('位审稿人', 'reviewers')} · ${s.language}${s.meta && html` · Area Chair`} · <a href="#/settings">${t('修改', 'Change')}</a></p>
+    <p class="muted">${s.reviewers} ${t('位审稿人', 'reviewers')}${agent && t(`（联网 Agent，每个最多 ${MAX_CALLS} 次联网）`, ` (web agents, up to ${MAX_CALLS} web calls each)`)} · ${s.language}${s.meta && html` · Area Chair`} · <a href="#/settings">${t('修改', 'Change')}</a></p>
     <button class="btn primary" id="go">${t('提交并开始审稿', 'Submit and start review')}</button> <span id="err" class="error" role="alert"></span></form></div>`;
 
   const form = $('#sf'), err = $('#err');
@@ -241,15 +261,15 @@ async function forumView(id) {
     if (r.status === 'error') return html`<p class="alert bad">${t('生成失败：', 'Generation failed: ')}${r.error}</p>${r.raw && html`<details><summary>${t('查看原始输出', 'Raw output')}</summary><pre class="live">${r.raw}</pre></details>`}`;
     if (!isActive(id)) return html`<p class="muted">${r.status === 'running' ? t('已中断（页面被关闭或刷新）。', 'Interrupted (the page was closed or reloaded).') : t('尚未开始。', 'Not started.')}</p>`;
     if (r.status === 'pending') return html`<p class="muted">${r.type === 'meta' ? t('等待所有审稿完成…', 'Waiting for all reviews…') : t('排队中…', 'Queued…')}</p>`;
-    return html`<p class="muted"><span class="spin"></span> <span data-think="${r.key}"></span></p><pre class="live" data-live="${r.key}"></pre>`;
+    return html`<p class="muted"><span class="spin"></span> <span data-think="${r.key}"></span></p><div data-steps="${r.key}"></div><pre class="live" data-live="${r.key}"></pre>`;
   };
   const field = (f) => ([k, label, scale]) => (f[k] == null || f[k] === '' ? '' : scale
     ? html`<div class="nf"><b>${label}:</b> ${f[k]}${scale[f[k]].length > 10 ? ': ' : ' '}${scale[f[k]]}</div>`
     : html`<div class="nf"><b>${label}:</b> ${md(f[k])}</div>`);
   const body = (r) => {
-    if (r.status !== 'done') return statusRow(r);
+    if (r.status !== 'done') return html`${statusRow(r)}${r.status === 'error' && traceBlock(r)}`;
     const rows = r.type === 'review' ? REVIEW_FIELDS : META_FIELDS.filter(([k]) => k.startsWith('decision') === (r.type === 'decision'));
-    return html`${rows.map(field(r.fields))}`;
+    return html`${rows.map(field(r.fields))}${r.type !== 'decision' && traceBlock(r)}`;
   };
 
   function drawLive() {
@@ -260,6 +280,8 @@ async function forumView(id) {
       el.textContent = text;
       el.hidden = !text;
       el.scrollTop = el.scrollHeight;
+      const steps = l.trace?.steps || [];
+      $(`[data-steps="${el.dataset.live}"]`, view).innerHTML = steps.length ? traceSteps(l.trace) : '';
       const s = $(`[data-think="${el.dataset.live}"]`, view);
       s.textContent = text ? t('正在撰写…', 'Writing…') : l.thinking || l.text ? t('正在思考…', 'Thinking…') : t('正在阅读论文…', 'Reading the paper…');
     }
@@ -291,7 +313,7 @@ async function forumView(id) {
     if (sort === 'new') shown.reverse();
     $('#replies').innerHTML = html`${shown.map((r) => html`<section class="note note-${r.type}" id="n-${r.key}">
       <h4><button type="button" class="fold" data-fold="${r.key}" aria-expanded="${String(!collapsed.has(id + r.key))}" aria-label="${t('折叠或展开', 'Collapse or expand')}">${collapsed.has(id + r.key) ? '+' : '−'}</button>${r.title}</h4>
-      <div class="meta"><span class="sig">${r.type === 'review' ? 'Official Review' : r.type === 'meta' ? 'Meta Review' : 'Decision'}</span><span>${r.sign}</span>${r.type === 'review' && roleOf(r) && html`<span class="role" title="${t('审稿重点 · 风格', 'Focus · style')}">${roleOf(r)}</span>`}${r.cdate && html`<span>${fmtDate(r.cdate)}</span>`}<span class="ai">AI-generated${r.model && `: ${r.model}`}</span>${r.type !== 'decision' && r.usage?.output && html`<span>${t('输出', 'Output')} ${fmtTok(r.usage.output)} tokens${r.usage.thinking > 0 && ` (${t('含思考', 'thinking')} ${fmtTok(r.usage.thinking)})`}</span>`}</div>
+      <div class="meta"><span class="sig">${r.type === 'review' ? 'Official Review' : r.type === 'meta' ? 'Meta Review' : 'Decision'}</span><span>${r.sign}</span>${r.type !== 'decision' && roleOf(r) && html`<span class="role" title="${t('审稿重点 · 风格', 'Focus · style')}">${roleOf(r)}</span>`}${r.cdate && html`<span>${fmtDate(r.cdate)}</span>`}<span class="ai">AI-generated${r.model && `: ${r.model}`}</span>${r.type !== 'decision' && r.usage?.output && html`<span>${t('输出', 'Output')} ${fmtTok(r.usage.output)} tokens${r.usage.thinking > 0 && ` (${t('含思考', 'thinking')} ${fmtTok(r.usage.thinking)})`}</span>`}</div>
       ${!collapsed.has(id + r.key) && html`<div class="content">${body(r)}</div>`}</section>`)}`;
     drawLive();
   }
@@ -372,6 +394,8 @@ function settingsView() {
     <p><button class="btn" type="button" id="test">${t('测试连接', 'Test connection')}</button> <span id="tr" role="status"></span></p>
     <h2>${t('审稿', 'Review')}</h2>
     ${text('venue', t('会议名称', 'Venue name'), '')}
+    ${select('method', t('审稿方式', 'Review method'), [['panel', t('标准：只读论文，不联网', 'Standard: reads the paper only, no web access')], ['agent', t(`联网 Agent：每位审稿人和 Area Chair 各自搜索（每个最多 ${MAX_CALLS} 次）`, `Web agents: each reviewer and the area chair searches on its own (up to ${MAX_CALLS} calls each)`)]],
+    t('每个 Agent 独立工作，各输出一份意见，费用和耗时都更高。使用 OpenAI Responses API（/v1/responses）和 web_search 工具，需要接口和模型都支持。搜索词由模型根据论文拟定，会发送给搜索引擎。', 'Agents work independently and each writes one answer; this costs more and takes longer. Uses the OpenAI Responses API (/v1/responses) with the web_search tool; both the API and the model must support it. The model writes the queries from your paper and they reach a search engine.'))}
     <div class="grid">${select('reviewers', t('审稿人数', 'Reviewers'), [1, 2, 3, 4, 5, 6].map((n) => [n, n]))}
     ${select('language', t('审稿语言', 'Review language'), [['English', 'English'], ['Simplified Chinese', '简体中文']])}
     ${select('concurrency', t('同时进行', 'In parallel'), [1, 2, 3, 6].map((n) => [n, n]))}</div>
@@ -401,7 +425,8 @@ function settingsView() {
     return o;
   };
   const drawSent = () => {
-    const p = thinkingParams(read());
+    const now = read(), agent = now.method === 'agent';
+    const p = agent ? reasoningParams(now) : thinkingParams(now);
     $('#sent').innerHTML = Object.keys(p).length ? html`${t('将发送：', 'Will send: ')}<code>${JSON.stringify(p)}</code>` : '';
   };
   const checkExtra = (o) => { try { parseExtra(o.extraBody); } catch (e) { throw new Error(`${t('附加请求参数不是有效的 JSON 对象：', 'Extra request fields are not a valid JSON object: ')}${e.message}`); } };
@@ -426,6 +451,14 @@ function settingsView() {
     if (!cfg.model) throw new Error(t('请填写模型名称。', 'Enter a model name.'));
     checkExtra(cfg);
     const t0 = performance.now();
+    if (cfg.method === 'agent') {
+      const trace = newTrace();
+      await runAgent(cfg, { instructions: 'Answer in one short sentence.', text: 'Use web search once to find the title of the paper with arXiv id 1706.03762.' }, trace);
+      const via = `${((performance.now() - t0) / 1000).toFixed(1)} s, ${routeOf(cfg) === 'proxy' ? t('经转发', 'through relay') : t('直连', 'direct')}`;
+      if (!trace.steps.length) throw new Error(t(`Responses API 可用（${via}），但模型没有调用 web_search，可能不支持联网。`, `The Responses API works (${via}), but the model did not call web_search and may not support it.`));
+      say(t(`Agent 可用：Responses API 和 web_search 均正常（${via}）。`, `Agent ready: the Responses API and web_search both work (${via}).`));
+      return;
+    }
     const out = await chat(cfg, [{ role: 'user', content: 'Which number is larger, 9.11 or 9.9? Think it through, then answer with the number only.' }]);
     const wants = !['default', 'off'].includes(cfg.thinking);
     const note = out.thought ? t(' 模型进行了思考。', ' The model used thinking.')

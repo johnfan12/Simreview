@@ -134,3 +134,62 @@ test('style goes into the prompt only when one is set', () => {
   assert.match(P.reviewPrompt(cfg, { persona: 1, style: 0 }, false), /experimentalist[\s\S]*Your style: You hold a high bar/);
   for (const style of [null, undefined]) assert.doesNotMatch(P.reviewPrompt(cfg, { persona: 1, style }, false), /Your style|undefined/);
 });
+
+const A = await import('../public/js/agent.js');
+const call = (id, queries, sources = []) => ({ type: 'response.output_item.done', item: { type: 'web_search_call', id, action: { type: 'search', queries, sources: sources.map((url) => ({ url })) } } });
+const msg = (id, text) => ({ type: 'message', id, content: [{ type: 'output_text', text, annotations: [{ type: 'url_citation', url: `https://x.org/${id}` }] }] });
+
+test('agent request keeps its guarantees even with extra fields', () => {
+  const cfg = { baseUrl: 'https://a.com/v1', model: 'm', thinking: 'high', maxTokens: '900', extraBody: '{"store":true,"max_tool_calls":50,"tools":[],"include":["x"],"seed":1,"previous_response_id":"r"}' };
+  const b = A.agentBody(cfg, { instructions: 'i', text: 't', images: ['data:x'] });
+  assert.deepEqual([b.store, b.stream, b.max_tool_calls, b.seed, b.max_output_tokens, b.previous_response_id], [false, true, 5, 1, 900, undefined]);
+  assert.deepEqual(b.tools, [{ type: 'web_search' }]);
+  assert.deepEqual(b.reasoning, { effort: 'high' });
+  assert.deepEqual(b.input[0].content.map((c) => c.type), ['input_text', 'input_image']);
+  const off = A.agentBody(cfg, { instructions: 'i', text: 't' }, { search: false });
+  assert.ok(!('tools' in off) && !('max_tool_calls' in off) && !('include' in off));
+});
+
+test('agent stream: steps, sources and only the last message', () => {
+  const trace = A.newTrace(), s = A.reducer(trace);
+  s.take({ type: 'response.output_item.added', item: { type: 'reasoning', id: 'r' } });
+  s.take({ type: 'response.output_text.delta', item_id: 'm1', delta: 'Let me search.' });
+  s.take({ type: 'response.web_search_call.in_progress', item_id: 'w1' });
+  s.take(call('w1', ['sparse attention'], ['https://arxiv.org/abs/1', 'javascript:alert(1)']));
+  s.take({ type: 'response.output_item.done', item: { type: 'web_search_call', id: 'w2', action: { type: 'open_page', url: 'https://b.org/' } } });
+  s.take({ type: 'response.output_text.delta', item_id: 'm2', delta: 'FINAL' });
+  s.take({ type: 'response.completed', response: { output: [msg('m1', 'Let me search.'), msg('m2', 'FINAL review')], usage: { input_tokens: 9, output_tokens: 5, output_tokens_details: { reasoning_tokens: 2 } } } });
+  assert.equal(s.text, 'FINAL review');
+  assert.deepEqual(trace.steps.map((x) => [x.kind, x.detail]), [['search', ['sparse attention']], ['open', ['https://b.org/']]]);
+  assert.deepEqual(trace.sources, ['https://arxiv.org/abs/1', 'https://b.org/', 'https://x.org/m1', 'https://x.org/m2']);
+  assert.deepEqual([s.thought, s.usage.input, s.usage.thinking], [true, 9, 2]);
+  assert.throws(() => s.take({ type: 'response.failed', response: { error: { message: 'boom' } } }), /boom/);
+  assert.throws(() => s.take({ type: 'error', message: 'bad' }), /bad/);
+});
+
+test('the sixth web call trips the guard unless the server enforces the limit', () => {
+  const run = (cap) => {
+    let hits = 0;
+    const trace = A.newTrace(), s = A.reducer(trace, { onOverrun: () => { hits++; } });
+    s.take({ type: 'response.created', response: { max_tool_calls: cap } });
+    for (let i = 1; i <= 6; i++) s.take(call(`w${i}`, [`q${i}`]));
+    return [hits, trace.steps.length];
+  };
+  assert.deepEqual(run(null), [1, 5]);
+  assert.deepEqual(run(50), [1, 5]);
+  assert.deepEqual(run(5), [0, 5]);
+});
+
+test('links outside the retrieved sources are reported', () => {
+  const src = ['https://arxiv.org/pdf/2101.00001v2', 'https://www.site.org/a/'];
+  assert.deepEqual(A.uncitedLinks(['see [x](https://arxiv.org/abs/2101.00001) and https://site.org/a?utm_source=openai.', 3, '[y](https://made.up/z)'], src), ['https://made.up/z']);
+  assert.deepEqual(A.uncitedLinks(['https://a.b/c'], []), []);
+});
+
+test('web rules appear only for agents', () => {
+  const cfg = { venue: 'V', language: 'English' }, r = { rid: 'a', persona: 0, style: 1, fields: {} };
+  for (const [p, web] of [[P.reviewPrompt(cfg, r, false, 5), true], [P.metaPrompt(cfg, [r], 5), true], [P.reviewPrompt(cfg, r, false), false], [P.metaPrompt(cfg, [r]), false]]) {
+    assert.equal(/at most 5 web calls/.test(p) && /Confidentiality/.test(p), web);
+    assert.match(p, /Answer in this format/);
+  }
+});

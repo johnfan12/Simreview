@@ -4,7 +4,7 @@ const KEY = 'simreview.settings';
 export const DEFAULTS = {
   baseUrl: '', apiKey: '', model: '', mode: 'auto', accessCode: '',
   thinking: 'default', thinkingStyle: 'auto', extraBody: '', temperature: '', maxTokens: '', contextTokens: 100000, concurrency: 2,
-  venue: 'Simulated Conference 2026', reviewers: 3, mix: 'random', language: 'English', meta: true,
+  method: 'panel', venue: 'Simulated Conference 2026', reviewers: 3, mix: 'random', language: 'English', meta: true,
   extra: '', vision: false, visionPages: 10,
 };
 export const getSettings = () => {

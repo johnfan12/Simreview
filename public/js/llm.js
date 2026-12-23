@@ -5,7 +5,7 @@ export function normalizeBase(raw) {
   let s = (raw || '').trim();
   if (!s) return '';
   if (!/^https?:\/\//i.test(s)) s = (/^(localhost|127\.|\d+\.\d+\.\d+\.\d+)/.test(s) ? 'http://' : 'https://') + s;
-  s = s.replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\/(chat\/completions|models)$/, '');
+  s = s.replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\/(chat\/completions|responses|models)$/, '');
   let u;
   try { u = new URL(s); } catch { return ''; }
   return u.pathname === '/' ? `${u.origin}/v1` : s;
@@ -33,7 +33,7 @@ async function pickRoute(cfg, base, signal) {
   return route;
 }
 
-async function call(cfg, path, { body, signal } = {}) {
+export async function call(cfg, path, { body, signal } = {}) {
   const base = normalizeBase(cfg.baseUrl);
   if (!base) throw new ApiError('API base URL is not set.');
   const route = await pickRoute(cfg, base, signal);
@@ -194,13 +194,16 @@ const pause = (ms, signal) => new Promise((ok, no) => {
   signal?.addEventListener('abort', stop, { once: true });
 });
 
-/** Streams a chat completion; retries twice on rate limits and server errors. */
-export async function chat(cfg, messages, opts = {}) {
+/** Retries twice on rate limits and server errors, as long as allowed() agrees. */
+export async function retrying(fn, signal, allowed = () => true) {
   for (let i = 0; ; i++) {
-    try { return await once(cfg, messages, opts); } catch (e) {
+    try { return await fn(); } catch (e) {
       const retry = e instanceof ApiError && !e.proxy && (e.status === 429 || e.status >= 500);
-      if (!retry || i >= 2 || opts.signal?.aborted) throw e;
-      await pause(Math.min(e.retryAfter * 1000 || 3000 * 3 ** i, 60000), opts.signal);
+      if (!retry || i >= 2 || signal?.aborted || !allowed()) throw e;
+      await pause(Math.min(e.retryAfter * 1000 || 3000 * 3 ** i, 60000), signal);
     }
   }
 }
+
+/** Streams a chat completion. */
+export const chat = (cfg, messages, opts = {}) => retrying(() => once(cfg, messages, opts), opts.signal);

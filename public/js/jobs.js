@@ -2,6 +2,7 @@
 // tab only loses what was still being written.
 import { getSettings, getSub, getFiles, putSub } from './store.js';
 import { chat } from './llm.js';
+import { runAgent, newTrace, MAX_CALLS } from './agent.js';
 import { pdfImages } from './extract.js';
 import { SYSTEM, assignReviewers, buildContext, reviewPrompt, metaPrompt, parseReview, parseMeta } from './prompts.js';
 import { randomId } from './util.js';
@@ -31,20 +32,20 @@ export async function run(id, { reset = false } = {}) {
     if (!sub) return;
     if (reset) { sub.reviews = newReviews(cfg); sub.meta = null; }
     cfg.venue = sub.venue;
+    const web = cfg.method === 'agent' ? MAX_CALLS : 0;
     const todo = sub.reviews.filter((r) => r.status !== 'done');
-    for (const r of todo) Object.assign(r, { status: 'pending', error: '', raw: '' });
-    if (sub.meta?.status !== 'done') sub.meta = cfg.meta ? { status: 'pending' } : null;
+    for (const r of todo) Object.assign(r, { status: 'pending', error: '', raw: '', agent: web > 0, trace: null });
+    if (sub.meta?.status !== 'done') sub.meta = cfg.meta ? { status: 'pending', agent: web > 0 } : null;
     await save();
 
-    const step = async (item, key, messages, parse) => {
+    // make(update) asks the model and returns { text, finish, usage, thought }.
+    const step = async (item, key, make, parse) => {
       item.status = 'running';
       job.live.set(key, { text: '', thinking: false });
       await save();
       let text = '';
       try {
-        const out = await chat(cfg, messages, {
-          signal, onText: (s, thinking) => { text = s; job.live.set(key, { text: s, thinking }); emit('live', { id, key }); },
-        });
+        const out = await make((s, thinking) => { text = s; job.live.set(key, { text: s, thinking, trace: item.trace }); emit('live', { id, key }); });
         try { item.fields = parse(out.text); } catch (e) {
           throw out.finish === 'length' ? new Error(`${e.message} (output limit reached, raise max tokens)`) : e;
         }
@@ -76,10 +77,18 @@ export async function run(id, { reset = false } = {}) {
         ? [{ type: 'text', text: paper }, ...images.map((url) => ({ type: 'image_url', image_url: { url } })), { type: 'text', text: ask }]
         : `${paper}\n\n${ask}`,
     }];
+    // In agent mode every reviewer and the area chair is an agent of its own,
+    // with a separate search budget and no view of the others' searches.
+    const ask = (item, prompt) => (update) => {
+      if (!web) return chat(cfg, messages(prompt), { signal, onText: update });
+      item.trace = newTrace();
+      return runAgent(cfg, { instructions: SYSTEM, text: `${paper}\n\n${prompt}`, images }, item.trace,
+        { signal, onUpdate: (s) => update(s.text, s.thinking) });
+    };
     const queue = [...todo];
     const worker = async () => {
       for (let r; !signal.aborted && (r = queue.shift());)
-        await step(r, r.rid, messages(reviewPrompt(cfg, r, images.length > 0)), parseReview);
+        await step(r, r.rid, ask(r, reviewPrompt(cfg, r, images.length > 0, web)), parseReview);
     };
     await Promise.all(Array.from({ length: Math.max(1, Number(cfg.concurrency) || 1) }, worker));
     for (const r of queue) Object.assign(r, { status: 'error', error: 'Stopped.' });
@@ -87,7 +96,7 @@ export async function run(id, { reset = false } = {}) {
     if (sub.meta?.status === 'pending') {
       if (!signal.aborted && sub.reviews.every((r) => r.status === 'done')) {
         images = [];
-        await step(sub.meta, 'meta', messages(metaPrompt(cfg, sub.reviews)), parseMeta);
+        await step(sub.meta, 'meta', ask(sub.meta, metaPrompt(cfg, sub.reviews, web)), parseMeta);
       } else sub.meta = null;
     }
   } finally {

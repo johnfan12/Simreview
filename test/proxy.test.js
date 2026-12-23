@@ -50,6 +50,13 @@ test('forwards only the needed headers and passes status and body through', asyn
   });
 });
 
+test('relays the Responses endpoint but not stored responses', async () => {
+  await upstream((q, s) => { q.resume(); s.end('{}'); }, async (base) => {
+    assert.equal(await status(req(`${base}/responses`), {}, { allowPrivate: true }), 200);
+    assert.equal(await status(req(`${base}/responses/resp_1`), {}, { allowPrivate: true }), 400);
+  });
+});
+
 test('does not follow redirects', async () => {
   await upstream((q, s) => { s.writeHead(302, { location: 'https://evil.example/' }); s.end(); }, async (base) => {
     assert.equal(await status(req(`${base}/models`, { method: 'GET' }), {}, { allowPrivate: true }), 502);
