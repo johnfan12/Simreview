@@ -42,24 +42,45 @@ Rules:
 - The text was extracted automatically. Broken equations, odd tables, missing spaces and reading-order glitches are extraction artefacts, not writing flaws.
 - Appendix and supplementary material support the paper, but the main text must stand on its own.`;
 
-export function estimateTokens(s) {
-  const cjk = (s.match(/[\u2e80-\u9fff\uac00-\ud7af\uff00-\uffef]/g) || []).length;
-  return Math.ceil(cjk + (s.length - cjk) / 3.7);
+const PIECE = /([A-Za-z]+)|(\d+)|([\u2e80-\u9fff\uac00-\ud7af\uff00-\uffef])|(\n\s*)|[^\sA-Za-z0-9]/g;
+/** Walks the text once; returns the estimate, and where to cut when it passes max. */
+function scan(s, max = Infinity) {
+  let n = 0;
+  PIECE.lastIndex = 0;
+  for (let m; (m = PIECE.exec(s));) {
+    n += m[1] ? 1 + Math.max(0, m[1].length - 6) / 5 : m[2] ? Math.ceil(m[2].length / 3) : m[3] ? 0.9 : m[4] ? 0.8
+      : s.charCodeAt(m.index) < 128 ? 0.9 : 1.8;
+    if (n > max) return { tokens: max, end: m.index };
+  }
+  return { tokens: Math.ceil(n), end: s.length };
 }
-export function cutToTokens(s, max) {
-  if (estimateTokens(s) <= max) return s;
-  let lo = 0, hi = s.length;
-  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (estimateTokens(s.slice(0, mid)) <= max) lo = mid; else hi = mid - 1; }
-  return s.slice(0, lo);
+/** Tokenizer-free estimate, tuned on o200k/cl100k: paper text within about 6%, source code up to 35% high. */
+export const estimateTokens = (s) => scan(s).tokens;
+export const cutToTokens = (s, max) => s.slice(0, scan(s, max).end);
+
+function allocate(need, budget) {
+  const main = Math.min(need.main, budget);
+  const rest = budget - main;
+  const supplement = Math.min(need.supplement, Math.max(rest * 0.3, rest - need.appendix));
+  return { main, appendix: Math.min(need.appendix, rest - supplement), supplement };
+}
+const PROMPT_TOKENS = 1500; // system prompt, review form and submission fields other than the abstract
+
+/** Size of a submission against the budget. counts: { main, appendix, supplement } in tokens. */
+export function tokenReport(counts, cfg) {
+  const budget = Number(cfg.contextTokens) || 100000;
+  const need = { main: 0, appendix: 0, supplement: 0, ...counts };
+  const alloc = allocate(need, budget);
+  const parts = Object.keys(need).filter((k) => need[k]).map((k) => ({ key: k, tokens: need[k], kept: Math.floor((alloc[k] / need[k]) * 100) }));
+  const total = need.main + need.appendix + need.supplement;
+  const calls = Number(cfg.reviewers) + (cfg.meta ? 1 : 0);
+  return { budget, parts, total, over: total > budget, calls, input: calls * (Math.min(total, budget) + PROMPT_TOKENS) };
 }
 
 /** Fits main text, appendix and supplement into the budget, in that priority. */
 export function buildContext(sub, files, budget) {
   const need = (f) => (f ? estimateTokens(f.text) : 0);
-  const main = Math.min(need(files.main), budget);
-  const rest = budget - main;
-  const supp = Math.min(need(files.supplement), Math.max(rest * 0.3, rest - need(files.appendix)));
-  const alloc = { main, appendix: Math.min(need(files.appendix), rest - supp), supplement: supp };
+  const alloc = allocate({ main: need(files.main), appendix: need(files.appendix), supplement: need(files.supplement) }, budget);
   const notes = [];
   const part = (key, tag) => {
     const f = files[key];

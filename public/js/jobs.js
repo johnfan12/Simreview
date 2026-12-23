@@ -52,7 +52,7 @@ export async function run(id, { reset = false } = {}) {
         try { item.fields = parse(out.text); } catch (e) {
           throw out.finish === 'length' ? new Error(`${e.message} (output limit reached, raise max tokens)`) : e;
         }
-        Object.assign(item, { status: 'done', model: cfg.model, cdate: Date.now(), raw: '' });
+        Object.assign(item, { status: 'done', model: cfg.model, usage: out.usage, thought: out.thought, cdate: Date.now(), raw: '' });
       } catch (e) {
         Object.assign(item, { status: 'error', error: signal.aborted ? 'Stopped.' : e.message, raw: text });
       }

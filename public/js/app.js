@@ -1,8 +1,8 @@
 import { $, html, raw, t, getLang, setLang, fmtDate, fmtSize, toast, download, randomId } from './util.js';
 import { getSettings, saveSettings, DEFAULTS, listSubs, getSub, getFiles, createSub, deleteSub, clearAll } from './store.js';
-import { normalizeBase, listModels, chat, routeOf } from './llm.js';
+import { normalizeBase, listModels, chat, routeOf, thinkingParams, parseExtra } from './llm.js';
 import { readUpload } from './extract.js';
-import { REVIEW_FIELDS, META_FIELDS, estimateTokens, stripThinking } from './prompts.js';
+import { REVIEW_FIELDS, META_FIELDS, estimateTokens, tokenReport, stripThinking } from './prompts.js';
 import { bus, run, stop, forget, isActive, anyActive, liveText, newReviews } from './jobs.js';
 import { md, ensureMath } from './md.js';
 
@@ -13,6 +13,22 @@ let seq = 0;
 const ready = (s = getSettings()) => Boolean(normalizeBase(s.baseUrl) && s.model);
 const hostOf = (s) => { try { return new URL(normalizeBase(s.baseUrl)).host; } catch { return ''; } };
 const avg = (a) => (a.length ? (a.reduce((x, y) => x + y, 0) / a.length).toFixed(2) : '');
+
+const fmtTok = (n) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(n < 99950 ? 1 : 0)}k`);
+const PART = () => ({ main: t('正文', 'Main paper'), appendix: t('附录', 'Appendix'), supplement: t('补充材料', 'Supplement') });
+
+/** Estimated size of the parsed paper against the token budget in settings. */
+function tokenPanel(counts, cfg) {
+  const r = tokenReport(counts, cfg);
+  if (!r.total) return '';
+  return html`<div class="tokens${r.over && ' over'}">
+    <div><b>${t('预估 token', 'Estimated tokens')}:</b> ${fmtTok(r.total)} / ${fmtTok(r.budget)} (${Math.round((r.total / r.budget) * 100)}%)
+      <b class="verdict">${r.over ? t('超出上限，会被截断', 'Over budget, will be cut') : t('未超出上限', 'Within budget')}</b></div>
+    <div class="gauge" aria-hidden="true">${r.parts.map((p) => html`<i class="${p.key}" style="width:${((p.tokens / Math.max(r.total, r.budget)) * 100).toFixed(2)}%"></i>`)}</div>
+    <div class="legend">${r.parts.map((p) => html`<span><i class="${p.key}"></i>${PART()[p.key]} ${fmtTok(p.tokens)}${p.kept < 100 && html` <b>${t('保留', 'keeps')} ${p.kept}%</b>`}</span>`)}</div>
+    <p class="help">${t(`审稿共需约 ${r.calls} 次调用，输入合计约 ${fmtTok(r.input)}，不含输出和思考。`, `The review takes about ${r.calls} calls with ${fmtTok(r.input)} input tokens in total, excluding output and thinking.`)}${cfg.vision && t(' 页面图像未计入。', ' Page images are not counted.')}
+      ${t('上限在', 'The budget is set in ')}<a href="#/settings">${t('设置', 'settings')}</a>${t('中修改，应小于模型的上下文长度。', ' and should stay below the context length of your model.')}</p></div>`;
+}
 
 /* ---------- shell ---------- */
 function shell() {
@@ -106,6 +122,7 @@ function submitView() {
     ${slot('main', t('正文', 'Main paper'), '.pdf,.tex,.md,.txt', t('PDF（推荐）、LaTeX、Markdown 或纯文本。', 'PDF (recommended), LaTeX, Markdown or plain text.'), true)}
     ${slot('appendix', t('附录', 'Appendix'), '.pdf,.tex,.md,.txt', t('可选。正文 PDF 已包含附录时不用上传。', 'Optional. Skip it if the main PDF already contains the appendix.'))}
     ${slot('supplement', t('补充材料', 'Supplementary material'), '.zip,.pdf', t('可选，ZIP 或 PDF。ZIP 中的代码、文档和 PDF 会被读取，图片、数据和二进制文件只列出文件名。', 'Optional, ZIP or PDF. Code, documents and PDFs inside a ZIP are read; images, data and binaries are only listed.'))}
+    <div id="tok" aria-live="polite"></div>
     <div class="field"><label for="title"><span class="req">*</span>Title</label><input id="title" name="title" required></div>
     <div class="field"><label for="authors">Authors</label><input id="authors" name="authors" value="Anonymous"><p class="help">${t('只在页面显示，不会发给模型。正文里的作者信息不会自动移除。', 'Shown on the page only, never sent to the model. Author names inside the paper itself are not removed.')}</p></div>
     <div class="field"><label for="keywords">Keywords</label><input id="keywords" name="keywords" placeholder="${t('用逗号分隔', 'Comma separated')}"></div>
@@ -116,6 +133,7 @@ function submitView() {
   const form = $('#sf'), err = $('#err');
   const versions = {};
   let busy = 0;
+  const drawTokens = () => { $('#tok').innerHTML = tokenPanel(Object.fromEntries(Object.entries(files).map(([k, f]) => [k, f.tokens])), s); };
   form.onchange = async (e) => {
     const { key } = e.target.dataset;
     if (!key) return;
@@ -124,15 +142,18 @@ function submitView() {
     const file = e.target.files[0];
     delete files[key];
     info.className = 'info';
+    drawTokens();
     if (!file) { info.textContent = ''; return; }
     busy++;
     info.textContent = t('解析中…', 'Parsing…');
     try {
       const f = await readUpload(file, (n, all) => { if (v === versions[key]) info.textContent = `${t('解析中', 'Parsing')} ${n}/${all}`; });
       if (v !== versions[key]) return;
+      f.tokens = estimateTokens(f.text);
       files[key] = f;
+      drawTokens();
       const parts = [fmtSize(f.size), f.pages && `${f.pages} ${t('页', 'pages')}`, f.kind === 'zip' && t(`读取 ${f.read}/${f.files} 个文件`, `${f.read}/${f.files} files read`),
-        `≈ ${(estimateTokens(f.text) / 1000).toFixed(1)}k tokens`].filter(Boolean);
+        `≈ ${fmtTok(f.tokens)} tokens`].filter(Boolean);
       info.textContent = parts.join(' · ');
       if (f.kind === 'pdf' && f.text.length < f.pages * 150) {
         info.className = 'info error';
@@ -190,6 +211,7 @@ async function forumView(id) {
   }
   const link = (k, label) => (sub.files[k]?.kind === 'pdf'
     ? html`<a href="${urls[k]}" target="_blank" rel="noopener">${label}</a>` : html`<a href="${urls[k]}" download="${sub.files[k].name}">${label}</a>`);
+  const counts = Object.fromEntries(Object.keys(sub.files).filter((k) => files?.[k]).map((k) => [k, files[k].tokens ?? estimateTokens(files[k].text)]));
   await ensureMath(sub.abstract);
   if (cur !== seq) return;
 
@@ -247,11 +269,13 @@ async function forumView(id) {
     const done = sub.reviews.filter((r) => r.status === 'done');
     const unfinished = done.length < sub.reviews.length || (getSettings().meta && sub.meta?.status !== 'done');
     const col = (k) => done.map((r) => r.fields[k]);
+    const { usage: u } = done.at(-1) || {};
     $('#bar').innerHTML = html`
       ${done.length > 0 && html`<table class="scores"><tr><th>Reviewer</th><th>Rating</th><th>Confidence</th><th>Soundness</th><th>Presentation</th><th>Contribution</th></tr>
         ${done.map((r) => html`<tr><td><a href="#" data-jump="${r.rid}">${r.rid}</a></td>${['rating', 'confidence', 'soundness', 'presentation', 'contribution'].map((k) => html`<td>${r.fields[k]}</td>`)}</tr>`)}
         <tr class="avg"><td>Average</td>${['rating', 'confidence', 'soundness', 'presentation', 'contribution'].map((k) => html`<td>${avg(col(k))}</td>`)}</tr></table>`}
       ${sub.cuts?.length > 0 && html`<p class="alert">${t('超出上下文预算，已截断：', 'Cut to fit the context budget: ')}${sub.cuts.map((c) => `${FILE_LABEL[c.key].replace('PDF', 'Main paper')} (${t('保留', 'kept')} ${c.kept}%)`).join(', ')}. ${t('可在设置中提高上限。', 'Raise the limit in settings.')}</p>`}
+      ${done.length < sub.reviews.length ? tokenPanel(counts, getSettings()) : u?.input && html`<p class="muted">${t('每份审稿实际输入', 'Actual input per review')}: ${u.input.toLocaleString('en')} tokens (${t('由 API 返回', 'reported by the API')})</p>`}
       <div class="actions">
         ${active ? html`<button class="btn" data-act="stop">${t('停止', 'Stop')}</button><span class="muted">${t('审稿期间请保持此标签页打开。', 'Keep this tab open while reviews are written.')}</span>`
     : html`${unfinished && html`<button class="btn primary" data-act="run">${done.length || sub.reviews.some((r) => r.status === 'error') ? t('继续未完成的审稿', 'Continue unfinished reviews') : t('开始审稿', 'Start review')}</button>`}
@@ -264,7 +288,7 @@ async function forumView(id) {
     if (sort === 'new') shown.reverse();
     $('#replies').innerHTML = html`${shown.map((r) => html`<section class="note note-${r.type}" id="n-${r.key}">
       <h4><button type="button" class="fold" data-fold="${r.key}" aria-expanded="${String(!collapsed.has(id + r.key))}" aria-label="${t('折叠或展开', 'Collapse or expand')}">${collapsed.has(id + r.key) ? '+' : '−'}</button>${r.title}</h4>
-      <div class="meta"><span class="sig">${r.type === 'review' ? 'Official Review' : r.type === 'meta' ? 'Meta Review' : 'Decision'}</span><span>${r.sign}</span>${r.cdate && html`<span>${fmtDate(r.cdate)}</span>`}<span class="ai">AI-generated${r.model && `: ${r.model}`}</span></div>
+      <div class="meta"><span class="sig">${r.type === 'review' ? 'Official Review' : r.type === 'meta' ? 'Meta Review' : 'Decision'}</span><span>${r.sign}</span>${r.cdate && html`<span>${fmtDate(r.cdate)}</span>`}<span class="ai">AI-generated${r.model && `: ${r.model}`}</span>${r.type !== 'decision' && r.usage?.output && html`<span>${t('输出', 'Output')} ${fmtTok(r.usage.output)} tokens${r.usage.thinking > 0 && ` (${t('含思考', 'thinking')} ${fmtTok(r.usage.thinking)})`}</span>`}</div>
       ${!collapsed.has(id + r.key) && html`<div class="content">${body(r)}</div>`}</section>`)}`;
     drawLive();
   }
@@ -336,6 +360,9 @@ function settingsView() {
     <datalist id="presets">${PRESETS.map((p) => html`<option value="${p}">`)}</datalist>
     ${text('apiKey', 'API Key', t('以明文保存在此浏览器的 localStorage 中，请勿在公用电脑上保存。', 'Stored in plain text in this browser’s localStorage. Do not save it on a shared computer.'), 'type="password" autocomplete="off" spellcheck="false"')}
     <div class="field"><label for="model">Model</label><div class="row"><input id="model" name="model" value="${s.model}" list="models" spellcheck="false"><button class="btn" type="button" id="fetch">${t('获取模型列表', 'Load models')}</button></div><datalist id="models"></datalist></div>
+    ${select('thinking', t('思考强度（Thinking）', 'Thinking'), [['default', t('模型默认（不发送参数）', 'Model default (send nothing)')], ['off', t('关闭', 'Off')], ['low', t('低', 'Low')], ['medium', t('中', 'Medium')], ['high', t('高', 'High')], ['max', t('最高', 'Max')]],
+    t('强度越高，审稿越仔细，也更慢、更贵。并非每个模型都支持所有档位，选好后请测试连接。', 'Higher levels review more carefully but are slower and cost more. Not every model accepts every level, so test the connection after changing it.'))}
+    <p class="help" id="sent"></p>
     ${select('mode', t('连接方式', 'Connection'), [['auto', t('自动（推荐）：优先直连，不支持跨域时走自己部署的转发', 'Auto (recommended): direct, or your own relay if CORS blocks it')], ['direct', t('仅直连：浏览器直接访问 API', 'Direct only: browser to API')], ['proxy', t('仅转发：经过你部署的 Worker / 本地服务', 'Relay only: through your Worker or local server')]],
     t('转发不保存也不记录内容，但论文文本会经过它。', 'The relay stores and logs nothing, but the paper text passes through it.'))}
     ${text('accessCode', t('访问码', 'Access code'), t('仅当部署时设置了 ACCESS_CODE 才需要。', 'Only needed if ACCESS_CODE is set on the deployment.'), 'type="password" autocomplete="off"')}
@@ -348,11 +375,14 @@ function settingsView() {
     ${check('meta', t('生成 Area Chair 的 Meta Review 和最终决定', 'Write an Area Chair meta-review and a decision'))}
     ${check('vision', t('同时发送正文页面图像（需要视觉模型）', 'Also send page images of the paper (needs a vision model)'), t('让模型看到图表，费用更高。Vercel 默认限制请求体 4.5 MB，页数较多时请直连、用 Cloudflare 或本地运行。', 'Lets the model see figures, at a higher cost. Vercel limits request bodies to 4.5 MB by default; with many pages connect directly, or use Cloudflare or the local version.'))}
     ${text('visionPages', t('最多发送的页面图像数', 'Maximum page images'), '', 'type="number" min="1" max="50"')}
+    ${text('contextTokens', t('论文 token 上限', 'Paper token budget'), t('超出时依次优先保留正文、附录、补充材料。应小于模型的上下文长度，并给思考和输出留出空间。', 'If the paper is larger, the main text is kept first, then the appendix, then the supplement. Keep it below the context length of the model, with room for thinking and output.'), 'type="number" min="2000" step="1000"')}
     <div class="field"><label for="extra">${t('额外要求', 'Extra instructions')}</label><textarea id="extra" name="extra" rows="3" placeholder="${t('例如：按 NLP 会议的标准审稿，重点检查实验公平性。', 'For example: review as for an NLP venue and focus on fair baselines.')}">${s.extra}</textarea></div>
     <details><summary>${t('高级', 'Advanced')}</summary>
-    <div class="grid">${text('contextTokens', t('论文 token 上限', 'Paper token budget'), t('需小于模型上下文，留出输出空间。', 'Keep below the model context, with room for output.'), 'type="number" min="2000" step="1000"')}
-    ${text('maxTokens', 'max_tokens', t('留空则使用模型默认值。', 'Empty = model default.'), 'type="number" min="1"')}
-    ${text('temperature', 'temperature', t('留空则不发送。', 'Empty = not sent.'), 'type="number" min="0" max="2" step="0.1"')}</div></details>
+    ${select('thinkingStyle', t('思考参数格式', 'Thinking parameter format'), [['auto', t('自动（按 API 域名判断）', 'Auto (by API host)')], ['effort', 'reasoning_effort (OpenAI, Gemini, Kimi, vLLM, Ollama)'], ['thinking', 'thinking + reasoning_effort (DeepSeek, GLM)'], ['enable_thinking', 'enable_thinking + thinking_budget (Qwen, SiliconFlow)'], ['reasoning', 'reasoning (OpenRouter)'], ['claude', 'thinking + budget_tokens (Claude)']],
+    t('使用第三方中转站时，如果自动选择不生效，请按模型的原厂格式选择。', 'If you use a third-party gateway and auto has no effect, pick the format of the original model vendor.'))}
+    <div class="field"><label for="extraBody">${t('附加请求参数（JSON）', 'Extra request fields (JSON)')}</label><textarea id="extraBody" name="extraBody" rows="2" spellcheck="false" placeholder='{"chat_template_kwargs": {"enable_thinking": true}}'>${s.extraBody}</textarea><p class="help">${t('合并到每次请求中，会覆盖上面的同名参数。', 'Merged into every request; overrides fields of the same name.')}</p></div>
+    <div class="grid">${text('maxTokens', 'max_tokens', t('留空则使用模型默认值。思考也占用这个额度。', 'Empty = model default. Thinking counts towards it.'), 'type="number" min="1"')}
+    ${text('temperature', 'temperature', t('留空则不发送。开启思考时建议留空。', 'Empty = not sent. Best left empty with thinking.'), 'type="number" min="0" max="2" step="0.1"')}</div></details>
     <p class="actions"><button class="btn primary">${t('保存', 'Save')}</button><button class="btn danger" type="button" id="wipe">${t('清除全部本地数据', 'Erase all local data')}</button></p></form></div>`;
 
   const form = $('#cf');
@@ -365,6 +395,13 @@ function settingsView() {
     o.baseUrl = normalizeBase(o.baseUrl);
     return o;
   };
+  const drawSent = () => {
+    const p = thinkingParams(read());
+    $('#sent').innerHTML = Object.keys(p).length ? html`${t('将发送：', 'Will send: ')}<code>${JSON.stringify(p)}</code>` : '';
+  };
+  const checkExtra = (o) => { try { parseExtra(o.extraBody); } catch (e) { throw new Error(`${t('附加请求参数不是有效的 JSON 对象：', 'Extra request fields are not a valid JSON object: ')}${e.message}`); } };
+  form.oninput = drawSent;
+  drawSent();
   const explain = (e) => (e.proxy === 'access_code' ? t('此部署需要访问码。', 'This deployment needs an access code.')
     : e.status === 404 && routeOf(read()) === 'proxy' ? t('404：接口不存在。检查 Base URL；若部署在纯静态托管上，则没有转发功能。', '404: not found. Check the base URL; plain static hosting has no relay.') : e.message);
   const loadModels = async (cfg) => { const m = await listModels(cfg); $('#models').innerHTML = html`${m.map((x) => html`<option value="${x}">`)}`; return m; };
@@ -382,13 +419,18 @@ function settingsView() {
   $('#test').onclick = guarded($('#test'), async () => {
     const cfg = read();
     if (!cfg.model) throw new Error(t('请填写模型名称。', 'Enter a model name.'));
+    checkExtra(cfg);
     const t0 = performance.now();
-    await chat(cfg, [{ role: 'user', content: 'Reply with the single word OK.' }]);
-    say(t(`连接成功（${routeOf(cfg) === 'proxy' ? '经转发' : '直连'}，${((performance.now() - t0) / 1000).toFixed(1)} 秒）。`, `Connected (${routeOf(cfg) === 'proxy' ? 'through relay' : 'direct'}, ${((performance.now() - t0) / 1000).toFixed(1)} s).`));
+    const out = await chat(cfg, [{ role: 'user', content: 'Which number is larger, 9.11 or 9.9? Think it through, then answer with the number only.' }]);
+    const wants = !['default', 'off'].includes(cfg.thinking);
+    const note = out.thought ? t(' 模型进行了思考。', ' The model used thinking.')
+      : wants ? t(' 参数已被接受，但没有看到思考内容：有些服务商不返回，也可能是模型不支持或参数格式不对。', ' The setting was accepted, but no thinking was seen: some providers hide it, or the model or parameter format does not support it.') : '';
+    say(t(`连接成功（${routeOf(cfg) === 'proxy' ? '经转发' : '直连'}，${((performance.now() - t0) / 1000).toFixed(1)} 秒）。`, `Connected (${routeOf(cfg) === 'proxy' ? 'through relay' : 'direct'}, ${((performance.now() - t0) / 1000).toFixed(1)} s).`) + note);
   });
   form.onsubmit = (e) => {
     e.preventDefault();
     const o = read();
+    try { checkExtra(o); } catch (ex) { toast(ex.message, true); return; }
     form.elements.baseUrl.value = o.baseUrl;
     saveSettings(o);
     toast(t('已保存在此浏览器。', 'Saved in this browser.'));

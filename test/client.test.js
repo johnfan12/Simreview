@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 globalThis.localStorage = { getItem: () => null, setItem() {} };
-const { normalizeBase, sseParser } = await import('../public/js/llm.js');
+const { normalizeBase, sseParser, thinkingParams, requestBody, parseExtra } = await import('../public/js/llm.js');
 const P = await import('../public/js/prompts.js');
 const { md } = await import('../public/js/md.js');
 const { cleanText, guessAbstract } = await import('../public/js/extract.js');
@@ -73,4 +73,43 @@ test('paper text cleanup', () => {
   assert.equal(guessAbstract('Abstract\nWe do.\n∗Equal contribution.\n1\n\n[Page 2]\nMore.\n1 Introduction'), 'We do. More.');
   assert.equal(guessAbstract('Abstract\nWe do.\n1 INTRODUCTIONPretrained\nx'), 'We do.');
   assert.equal(guessAbstract('标题\n摘要：我们提出方法。\n关键词：a'), '我们提出方法。');
+});
+
+test('thinking level maps to the format of each provider', () => {
+  const p = (baseUrl, thinking, more) => thinkingParams({ baseUrl, thinking, ...more });
+  assert.deepEqual(p('https://api.deepseek.com/v1', 'default'), {});
+  assert.deepEqual(p('https://api.openai.com/v1', 'high'), { reasoning_effort: 'high' });
+  assert.deepEqual(p('https://gateway.example/v1', 'off'), { reasoning_effort: 'none' });
+  assert.deepEqual(p('https://api.deepseek.com/v1', 'max'), { thinking: { type: 'enabled' }, reasoning_effort: 'max' });
+  assert.deepEqual(p('https://open.bigmodel.cn/api/paas/v4', 'off'), { thinking: { type: 'disabled' } });
+  assert.deepEqual(p('https://dashscope.aliyuncs.com/compatible-mode/v1', 'low'), { enable_thinking: true, thinking_budget: 4096 });
+  assert.deepEqual(p('https://openrouter.ai/api/v1', 'medium'), { reasoning: { effort: 'medium' } });
+  assert.deepEqual(p('https://api.anthropic.com/v1', 'low'), { thinking: { type: 'enabled', budget_tokens: 4096 } });
+  assert.deepEqual(p('https://gateway.example/v1', 'low', { thinkingStyle: 'enable_thinking' }), { enable_thinking: true, thinking_budget: 4096 });
+  assert.deepEqual(p('https://notdeepseek.com/v1', 'low'), { reasoning_effort: 'low' });
+});
+
+test('request body respects limits and extra fields', () => {
+  const b = (c) => requestBody({ model: 'm', temperature: '', maxTokens: '', ...c }, []);
+  assert.equal(b({ baseUrl: 'https://a.com/v1' }).max_tokens, undefined);
+  assert.equal(b({ baseUrl: 'https://api.openai.com/v1', maxTokens: '500' }).max_completion_tokens, 500);
+  const c = b({ baseUrl: 'https://api.anthropic.com/v1', thinking: 'high', maxTokens: '8000' });
+  assert.ok(c.max_tokens > c.thinking.budget_tokens);
+  assert.equal(b({ baseUrl: 'https://a.com/v1', thinking: 'low', extraBody: '{"reasoning_effort":"xhigh","stream":false}' }).reasoning_effort, 'xhigh');
+  assert.equal(b({ baseUrl: 'https://a.com/v1', extraBody: '{"stream":false}' }).stream, true);
+  for (const bad of ['[1]', '3', '{a}']) assert.throws(() => parseExtra(bad));
+});
+
+test('token estimate and budget report', () => {
+  // Reference counts from the o200k tokenizer.
+  const near = (s, real, tol) => { const e = P.estimateTokens(s); assert.ok(Math.abs(e / real - 1) < tol, `${e} vs ${real}`); };
+  near('0.123,4.56,789\n'.repeat(500), 5000, 0.1);
+  near('\\begin{equation}\\mathcal{L}(\\theta)=\\frac{1}{N}\\sum_{i=1}^{N}\\|f_\\theta(x_i)-y_i\\|^2\\end{equation}\n'.repeat(100), 4800, 0.25);
+  const cfg = { contextTokens: 100, reviewers: 3, meta: true };
+  const ok = P.tokenReport({ main: 60, appendix: 40 }, cfg);
+  assert.deepEqual([ok.over, ok.calls, ok.parts.map((x) => x.kept)], [false, 4, [100, 100]]);
+  const over = P.tokenReport({ main: 80, appendix: 40, supplement: 100 }, cfg);
+  assert.equal(over.over, true);
+  assert.deepEqual(over.parts.map((x) => x.kept), [100, 35, 6]);
+  assert.ok(P.estimateTokens(P.cutToTokens('word '.repeat(1000), 100)) <= 101);
 });

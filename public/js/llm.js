@@ -89,22 +89,86 @@ export function sseParser() {
   };
 }
 
+/** Providers switch thinking on in different ways; the style is guessed from the host. */
+export function thinkingStyle(cfg) {
+  if (cfg.thinkingStyle && cfg.thinkingStyle !== 'auto') return cfg.thinkingStyle;
+  let h = '';
+  try { h = new URL(normalizeBase(cfg.baseUrl)).hostname; } catch { /* not set yet */ }
+  const on = (...d) => d.some((x) => h === x || h.endsWith(`.${x}`));
+  if (on('anthropic.com')) return 'claude';
+  if (on('openrouter.ai')) return 'reasoning';
+  if (on('deepseek.com', 'bigmodel.cn', 'z.ai')) return 'thinking';
+  if (on('aliyuncs.com', 'siliconflow.cn', 'siliconflow.com')) return 'enable_thinking';
+  return 'effort';
+}
+const BUDGET = { low: 4096, medium: 12288, high: 24576, max: 32768 };
+
+/** Request fields for the chosen thinking level. "default" sends nothing. */
+export function thinkingParams(cfg) {
+  const level = cfg.thinking;
+  if (!level || level === 'default') return {};
+  const off = level === 'off';
+  switch (thinkingStyle(cfg)) {
+    case 'claude': return { thinking: off ? { type: 'disabled' } : { type: 'enabled', budget_tokens: BUDGET[level] } };
+    case 'reasoning': return { reasoning: { effort: off ? 'none' : level } };
+    case 'thinking': return off ? { thinking: { type: 'disabled' } } : { thinking: { type: 'enabled' }, reasoning_effort: level };
+    case 'enable_thinking': return off ? { enable_thinking: false } : { enable_thinking: true, thinking_budget: BUDGET[level] };
+    default: return { reasoning_effort: off ? 'none' : level };
+  }
+}
+
+/** Parses the user's extra JSON fields; throws on anything but an object. */
+export function parseExtra(src) {
+  if (!src?.trim()) return {};
+  const o = JSON.parse(src);
+  if (!o || typeof o !== 'object' || Array.isArray(o)) throw new Error('not a JSON object');
+  delete o.messages;
+  delete o.stream;
+  return o;
+}
+
+export function requestBody(cfg, messages) {
+  const body = { model: cfg.model, messages, stream: true, stream_options: { include_usage: true }, ...thinkingParams(cfg) };
+  if (cfg.temperature !== '' && cfg.temperature != null) body.temperature = Number(cfg.temperature);
+  // OpenAI's reasoning models only accept the newer name.
+  const key = /^https:\/\/api\.openai\.com\//.test(normalizeBase(cfg.baseUrl)) ? 'max_completion_tokens' : 'max_tokens';
+  let max = Number(cfg.maxTokens) || 0;
+  // Claude's thinking budget has to stay below the output limit.
+  const budget = body.thinking?.budget_tokens;
+  if (budget && max <= budget) max = budget + (max || 16000);
+  if (max) body[key] = max;
+  return { ...body, ...parseExtra(cfg.extraBody) };
+}
+
+const noUsage = new Set(); // APIs that reject stream_options
+
 const textOf = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((p) => p.text || '').join('') : '');
 
-async function once(cfg, messages, { signal, onText, maxTokens }) {
-  const body = { model: cfg.model, messages, stream: true };
-  if (cfg.temperature !== '' && cfg.temperature != null) body.temperature = Number(cfg.temperature);
-  const max = maxTokens || Number(cfg.maxTokens);
-  if (max) body.max_tokens = max;
-  const r = await call(cfg, '/chat/completions', { body, signal });
-  let text = '', finish = '', thinking = false;
+async function once(cfg, messages, { signal, onText }) {
+  const base = normalizeBase(cfg.baseUrl);
+  const body = requestBody(cfg, messages);
+  if (noUsage.has(base)) delete body.stream_options;
+  let r;
+  try { r = await call(cfg, '/chat/completions', { body, signal }); } catch (e) {
+    if (!body.stream_options || !/stream_options|include_usage/i.test(e.message)) throw e;
+    noUsage.add(base);
+    delete body.stream_options;
+    r = await call(cfg, '/chat/completions', { body, signal });
+  }
+  let text = '', finish = '', thinking = false, thought = false, usage = null;
   const take = (j) => {
     if (j.error) throw new ApiError(j.error.message || JSON.stringify(j.error), { status: Number(j.error.status || j.error.code) || 0 });
+    if (j.usage) {
+      usage = { input: j.usage.prompt_tokens, output: j.usage.completion_tokens, thinking: j.usage.completion_tokens_details?.reasoning_tokens };
+      if (usage.thinking) thought = true;
+    }
     const c = j.choices?.[0];
     if (!c) return;
     const d = c.delta || c.message || {};
     const piece = textOf(d.content);
-    if (piece) { text += piece; thinking = false; } else if (d.reasoning_content || d.reasoning) thinking = true;
+    const thinks = Boolean(d.reasoning_content || d.reasoning);
+    if (thinks) thought = true;
+    if (piece) { text += piece; thinking = false; } else if (thinks) thinking = true;
     if (c.finish_reason) finish = c.finish_reason;
     onText?.(text, thinking);
   };
@@ -120,7 +184,8 @@ async function once(cfg, messages, { signal, onText, maxTokens }) {
     } finally { reader.cancel().catch(() => {}); }
   }
   if (!text.trim()) throw new ApiError(finish === 'length' ? 'The output limit was used up before any answer. Raise max tokens.' : 'The model returned an empty answer.');
-  return { text, finish };
+  if (/<think(?:ing)?>/i.test(text)) thought = true;
+  return { text, finish, usage, thought };
 }
 
 const pause = (ms, signal) => new Promise((ok, no) => {

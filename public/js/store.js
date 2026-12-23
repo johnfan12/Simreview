@@ -3,7 +3,7 @@
 const KEY = 'simreview.settings';
 export const DEFAULTS = {
   baseUrl: '', apiKey: '', model: '', mode: 'auto', accessCode: '',
-  temperature: '', maxTokens: '', contextTokens: 100000, concurrency: 2,
+  thinking: 'default', thinkingStyle: 'auto', extraBody: '', temperature: '', maxTokens: '', contextTokens: 100000, concurrency: 2,
   venue: 'Simulated Conference 2026', reviewers: 3, language: 'English', meta: true,
   extra: '', vision: false, visionPages: 10,
 };
