@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.vercel/
+.env*
+.dev.vars
+.DS_Store
+*.log

@@ -1,0 +1,16 @@
+{
+  "name": "simreview",
+  "version": "1.0.0",
+  "description": "Local-first AI peer review simulator with an OpenReview-style forum",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node scripts/server.mjs",
+    "setup": "node scripts/setup.mjs",
+    "deploy": "npx --yes wrangler@4 deploy",
+    "deploy:vercel": "npx --yes vercel@latest deploy --prod",
+    "test": "node --test"
+  }
+}

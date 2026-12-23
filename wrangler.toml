@@ -1,0 +1,12 @@
+name = "simreview"
+main = "worker/index.js"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+# The relay handles paper text in transit only. Keep request logs off.
+[observability]
+enabled = false

@@ -1,0 +1,4 @@
+public/vendor/** linguist-vendored -diff
+*.bcmap binary
+*.wasm binary
+*.sh text eol=lf
