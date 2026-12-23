@@ -3,7 +3,7 @@
 import { getSettings, getSub, getFiles, putSub } from './store.js';
 import { chat } from './llm.js';
 import { pdfImages } from './extract.js';
-import { SYSTEM, PERSONAS, buildContext, reviewPrompt, metaPrompt, parseReview, parseMeta } from './prompts.js';
+import { SYSTEM, assignReviewers, buildContext, reviewPrompt, metaPrompt, parseReview, parseMeta } from './prompts.js';
 import { randomId } from './util.js';
 
 export const bus = new EventTarget();
@@ -13,11 +13,7 @@ export const isActive = (id) => jobs.has(id);
 export const anyActive = () => jobs.size > 0;
 export const liveText = (id, rid) => jobs.get(id)?.live.get(rid);
 
-export const newReviews = (n) => {
-  const start = crypto.getRandomValues(new Uint8Array(1))[0] % PERSONAS.length;
-  const order = n >= 3 ? PERSONAS.keys() : PERSONAS.map((_, i) => (i + start) % PERSONAS.length);
-  return [...order].slice(0, n).map((p) => ({ rid: randomId(4), persona: p, status: 'pending' }));
-};
+export const newReviews = (cfg) => assignReviewers(cfg.reviewers, cfg.mix).map((r) => ({ rid: randomId(4), ...r, status: 'pending' }));
 
 export function stop(id) { jobs.get(id)?.abort.abort(); }
 
@@ -33,7 +29,7 @@ export async function run(id, { reset = false } = {}) {
     const cfg = getSettings();
     sub = await getSub(id);
     if (!sub) return;
-    if (reset) { sub.reviews = newReviews(cfg.reviewers); sub.meta = null; }
+    if (reset) { sub.reviews = newReviews(cfg); sub.meta = null; }
     cfg.venue = sub.venue;
     const todo = sub.reviews.filter((r) => r.status !== 'done');
     for (const r of todo) Object.assign(r, { status: 'pending', error: '', raw: '' });
@@ -83,7 +79,7 @@ export async function run(id, { reset = false } = {}) {
     const queue = [...todo];
     const worker = async () => {
       for (let r; !signal.aborted && (r = queue.shift());)
-        await step(r, r.rid, messages(reviewPrompt(cfg, PERSONAS[r.persona], images.length > 0)), parseReview);
+        await step(r, r.rid, messages(reviewPrompt(cfg, r, images.length > 0)), parseReview);
     };
     await Promise.all(Array.from({ length: Math.max(1, Number(cfg.concurrency) || 1) }, worker));
     for (const r of queue) Object.assign(r, { status: 'error', error: 'Stopped.' });

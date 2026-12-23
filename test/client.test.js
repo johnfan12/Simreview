@@ -113,3 +113,24 @@ test('token estimate and budget report', () => {
   assert.deepEqual(over.parts.map((x) => x.kept), [100, 35, 6]);
   assert.ok(P.estimateTokens(P.cutToTokens('word '.repeat(1000), 100)) <= 101);
 });
+
+test('reviewer profiles are drawn without repeats and always cover method and experiments', () => {
+  const seen = new Set();
+  for (let i = 0; i < 300; i++) for (let n = 1; n <= 6; n++) {
+    const r = P.assignReviewers(n, 'random');
+    assert.equal(r.length, n);
+    assert.equal(new Set(r.map((x) => x.persona)).size, n);
+    assert.equal(new Set(r.map((x) => x.style)).size, n);
+    assert.ok(r.every((x) => P.PERSONAS[x.persona] && P.STYLES[x.style]));
+    if (n >= 3) assert.ok([0, 1].every((k) => r.some((x) => x.persona === k)));
+    if (n === 3) r.forEach((x) => seen.add(`p${x.persona}`).add(`s${x.style}`));
+  }
+  assert.equal(seen.size, 12);
+  assert.deepEqual(P.assignReviewers(2, 'fixed'), [{ persona: 0, style: null }, { persona: 1, style: null }]);
+});
+
+test('style goes into the prompt only when one is set', () => {
+  const cfg = { venue: 'V', language: 'English' };
+  assert.match(P.reviewPrompt(cfg, { persona: 1, style: 0 }, false), /experimentalist[\s\S]*Your style: You hold a high bar/);
+  for (const style of [null, undefined]) assert.doesNotMatch(P.reviewPrompt(cfg, { persona: 1, style }, false), /Your style|undefined/);
+});

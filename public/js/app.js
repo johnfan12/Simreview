@@ -2,7 +2,7 @@ import { $, html, raw, t, getLang, setLang, fmtDate, fmtSize, toast, download, r
 import { getSettings, saveSettings, DEFAULTS, listSubs, getSub, getFiles, createSub, deleteSub, clearAll } from './store.js';
 import { normalizeBase, listModels, chat, routeOf, thinkingParams, parseExtra } from './llm.js';
 import { readUpload } from './extract.js';
-import { REVIEW_FIELDS, META_FIELDS, estimateTokens, tokenReport, stripThinking } from './prompts.js';
+import { REVIEW_FIELDS, META_FIELDS, PERSONAS, STYLES, estimateTokens, tokenReport, stripThinking } from './prompts.js';
 import { bus, run, stop, forget, isActive, anyActive, liveText, newReviews } from './jobs.js';
 import { md, ensureMath } from './md.js';
 
@@ -16,6 +16,9 @@ const avg = (a) => (a.length ? (a.reduce((x, y) => x + y, 0) / a.length).toFixed
 
 const fmtTok = (n) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(n < 99950 ? 1 : 0)}k`);
 const PART = () => ({ main: t('正文', 'Main paper'), appendix: t('附录', 'Appendix'), supplement: t('补充材料', 'Supplement') });
+
+/** Focus and style a reviewer was given, e.g. "实验 · 严格挑剔". */
+const roleOf = (r) => [PERSONAS[r.persona], STYLES[r.style]].filter(Boolean).map((x) => t(x[0], x[1])).join(' · ');
 
 /** Estimated size of the parsed paper against the token budget in settings. */
 function tokenPanel(counts, cfg) {
@@ -182,7 +185,7 @@ function submitView() {
         id: randomId(10), number: Math.max(0, ...all.map((x) => x.number)) + 1, cdate: Date.now(), venue: s.venue,
         title, abstract, authors: form.authors.value.trim() || 'Anonymous', keywords: form.keywords.value.trim(),
         files: Object.fromEntries(Object.entries(files).map(([k, f]) => [k, { name: f.name, size: f.size, kind: f.kind }])),
-        reviews: newReviews(s.reviewers), meta: null,
+        reviews: newReviews(s), meta: null,
       };
       await createSub(sub, files);
       navigator.storage?.persist?.().catch(() => {});
@@ -288,7 +291,7 @@ async function forumView(id) {
     if (sort === 'new') shown.reverse();
     $('#replies').innerHTML = html`${shown.map((r) => html`<section class="note note-${r.type}" id="n-${r.key}">
       <h4><button type="button" class="fold" data-fold="${r.key}" aria-expanded="${String(!collapsed.has(id + r.key))}" aria-label="${t('折叠或展开', 'Collapse or expand')}">${collapsed.has(id + r.key) ? '+' : '−'}</button>${r.title}</h4>
-      <div class="meta"><span class="sig">${r.type === 'review' ? 'Official Review' : r.type === 'meta' ? 'Meta Review' : 'Decision'}</span><span>${r.sign}</span>${r.cdate && html`<span>${fmtDate(r.cdate)}</span>`}<span class="ai">AI-generated${r.model && `: ${r.model}`}</span>${r.type !== 'decision' && r.usage?.output && html`<span>${t('输出', 'Output')} ${fmtTok(r.usage.output)} tokens${r.usage.thinking > 0 && ` (${t('含思考', 'thinking')} ${fmtTok(r.usage.thinking)})`}</span>`}</div>
+      <div class="meta"><span class="sig">${r.type === 'review' ? 'Official Review' : r.type === 'meta' ? 'Meta Review' : 'Decision'}</span><span>${r.sign}</span>${r.type === 'review' && roleOf(r) && html`<span class="role" title="${t('审稿重点 · 风格', 'Focus · style')}">${roleOf(r)}</span>`}${r.cdate && html`<span>${fmtDate(r.cdate)}</span>`}<span class="ai">AI-generated${r.model && `: ${r.model}`}</span>${r.type !== 'decision' && r.usage?.output && html`<span>${t('输出', 'Output')} ${fmtTok(r.usage.output)} tokens${r.usage.thinking > 0 && ` (${t('含思考', 'thinking')} ${fmtTok(r.usage.thinking)})`}</span>`}</div>
       ${!collapsed.has(id + r.key) && html`<div class="content">${body(r)}</div>`}</section>`)}`;
     drawLive();
   }
@@ -340,7 +343,7 @@ async function forumView(id) {
 function toMarkdown(s) {
   const f = (rows, x) => rows.filter(([k]) => x[k] != null && x[k] !== '').map(([k, l, sc]) => `**${l}:** ${sc ? `${x[k]} (${sc[x[k]]})` : `\n\n${x[k]}`}`).join('\n\n');
   return [`# ${s.title}`, `${s.venue} Submission${s.number} · ${fmtDate(s.cdate)}`, '> AI-generated reviews from SimReview, for self-checking only.', `## Abstract\n\n${s.abstract}`,
-    ...s.reviews.filter((r) => r.status === 'done').map((r) => `## Official Review by Reviewer ${r.rid}\n\n${f(REVIEW_FIELDS, r.fields)}`),
+    ...s.reviews.filter((r) => r.status === 'done').map((r) => `## Official Review by Reviewer ${r.rid}\n\n*${roleOf(r)}*\n\n${f(REVIEW_FIELDS, r.fields)}`),
     s.meta?.status === 'done' && `## Meta Review by Area Chair\n\n${f(META_FIELDS, s.meta.fields)}`].filter(Boolean).join('\n\n');
 }
 
@@ -372,6 +375,8 @@ function settingsView() {
     <div class="grid">${select('reviewers', t('审稿人数', 'Reviewers'), [1, 2, 3, 4, 5, 6].map((n) => [n, n]))}
     ${select('language', t('审稿语言', 'Review language'), [['English', 'English'], ['Simplified Chinese', '简体中文']])}
     ${select('concurrency', t('同时进行', 'In parallel'), [1, 2, 3, 6].map((n) => [n, n]))}</div>
+    ${select('mix', t('审稿人设定', 'Reviewer profiles'), [['random', t('随机：每位审稿人随机抽取重点和风格', 'Random: each reviewer draws a focus and a style')], ['fixed', t('固定：每次用相同的重点，不带风格', 'Fixed: same focus every time, no style')]],
+    t('随机更接近真实审稿，但每次分数会有波动。对比论文修改前后的效果时，建议用固定。只影响新的投稿和“重新审稿”。', 'Random is closer to real reviewing, but scores vary between runs. Use fixed to compare versions of a paper. Applies to new submissions and "Review again".'))}
     ${check('meta', t('生成 Area Chair 的 Meta Review 和最终决定', 'Write an Area Chair meta-review and a decision'))}
     ${check('vision', t('同时发送正文页面图像（需要视觉模型）', 'Also send page images of the paper (needs a vision model)'), t('让模型看到图表，费用更高。Vercel 默认限制请求体 4.5 MB，页数较多时请直连、用 Cloudflare 或本地运行。', 'Lets the model see figures, at a higher cost. Vercel limits request bodies to 4.5 MB by default; with many pages connect directly, or use Cloudflare or the local version.'))}
     ${text('visionPages', t('最多发送的页面图像数', 'Maximum page images'), '', 'type="number" min="1" max="50"')}

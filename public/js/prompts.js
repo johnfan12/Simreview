@@ -24,14 +24,42 @@ export const META_FIELDS = [
   ['why_not_lower', 'Justification For Why Not Lower Score'], ['decision', 'Decision'], ['decision_comment', 'Comment'],
 ];
 
+/** What a reviewer concentrates on: [中文, English, prompt]. The first two are always covered by three or more reviewers. */
 export const PERSONAS = [
-  'You specialise in methodology and theory. Check whether definitions, assumptions, derivations and algorithms are correct and whether the claims follow from them.',
-  'You are an experimentalist. Check baselines, ablations, datasets, metrics, statistical significance, compute fairness and reproducibility, including any code in the supplementary material.',
-  'You know the literature of this area well. Check novelty, positioning against prior work, and whether the contribution is significant beyond incremental gains.',
-  'You are a sceptical generalist. Look for overclaiming, hidden assumptions, missing failure cases and unclear motivation.',
-  'You care about clarity and practical value. Check whether a reader could understand and use the work, and whether the evidence matches real use cases.',
-  'You are a balanced senior reviewer. Weigh strengths against weaknesses and separate fatal flaws from fixable ones.',
+  ['方法与理论', 'Methodology', 'You specialise in methodology and theory. Check whether definitions, assumptions, derivations and algorithms are correct and whether the claims follow from them.'],
+  ['实验', 'Experiments', 'You are an experimentalist. Check baselines, ablations, datasets, metrics, statistical significance, compute fairness and reproducibility, including any code in the supplementary material.'],
+  ['新颖性', 'Novelty', 'You know the literature of this area well. Check novelty, positioning against prior work, and whether the contribution is significant beyond incremental gains.'],
+  ['质疑结论', 'Scepticism', 'You are a sceptical generalist. Look for overclaiming, hidden assumptions, missing failure cases and unclear motivation.'],
+  ['清晰度与实用性', 'Clarity and use', 'You care about clarity and practical value. Check whether a reader could understand and use the work, and whether the evidence matches real use cases.'],
+  ['全面权衡', 'Overall balance', 'You are a senior reviewer who weighs the whole paper. Set strengths against weaknesses and separate fatal flaws from fixable ones.'],
 ];
+
+/** How a reviewer writes and scores: [中文, English, prompt]. */
+export const STYLES = [
+  ['严格挑剔', 'Strict', 'You hold a high bar and are hard to convince. Write in a direct, critical tone. When torn between two ratings, choose the lower one.'],
+  ['温和建设性', 'Constructive', 'You want to help the authors improve. Write in an encouraging tone and attach a concrete, feasible fix to each weakness. When torn between two ratings, choose the higher one.'],
+  ['简短直接', 'Brief', 'You are busy and write little. Use short sentences, no pleasantries, at most three strengths, three weaknesses and two questions, and keep only what drives your rating.'],
+  ['逐条细抠', 'Meticulous', 'You read line by line. Besides the major points, list minor ones separately: notation, inconsistent numbers, unclear captions, missing details. Give the exact location of each. Do not let minor points lower the rating.'],
+  ['非本领域', 'Outsider', 'You work in a neighbouring field. Write as an informed outsider: ask for explanations of steps you cannot follow, say openly what you could not judge, and set confidence to 2 or 3.'],
+  ['中立克制', 'Neutral', 'You write in a calm, neutral tone of medium length and give strengths and weaknesses equal care.'],
+];
+
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+/** Picks focus and style for n reviewers, without repeats. "fixed" is the same on every run. */
+export function assignReviewers(n, mix) {
+  const all = [...PERSONAS.keys()];
+  if (mix === 'fixed') return all.slice(0, n).map((persona) => ({ persona, style: null }));
+  const focus = n >= 3 ? shuffle([0, 1, ...shuffle(all.slice(2)).slice(0, n - 2)]) : shuffle(all).slice(0, n);
+  const styles = shuffle([...STYLES.keys()]);
+  return focus.map((persona, i) => ({ persona, style: styles[i] }));
+}
 
 export const SYSTEM = `You take part in a simulated peer review for a selective machine-learning-style conference (acceptance rate roughly 25-30%). The authors use it to improve a draft before a real submission, so honest, specific criticism helps them more than politeness.
 
@@ -107,8 +135,8 @@ const figures = (vision) => (vision
   ? 'Images of the first pages are attached; use them to check figures and tables.'
   : 'You only see extracted text, not the figures. Do not claim that figures are missing or poor; judge them by captions and discussion.');
 
-export const reviewPrompt = (cfg, persona, vision) => `You are an official reviewer for ${cfg.venue}. ${persona}
-${figures(vision)}
+export const reviewPrompt = (cfg, { persona, style }, vision) => `You are an official reviewer for ${cfg.venue}. ${PERSONAS[persona][2]}
+${STYLES[style] ? `\nYour style: ${STYLES[style][2]} The style only affects tone, length and close calls on the score. Never invent, exaggerate or hide a flaw to fit it, never mention it in the review, and still fill in every section.\n` : ''}${figures(vision)}
 
 Read the submission above and write one independent review. Scoring: most submissions deserve 3, 5 or 6. Give 8 or 10 only for clearly strong work and 1 for seriously flawed work. The rating must agree with the weaknesses you list.
 

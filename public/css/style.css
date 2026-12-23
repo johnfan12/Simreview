@@ -112,3 +112,4 @@ details > summary { cursor: pointer; color: var(--blue); margin-bottom: 10px; }
 .tokens .legend b { color: var(--bad); }
 .help code { background: #efebe3; padding: 1px 4px; overflow-wrap: anywhere; }
 #sent { margin: -14px 0 18px; } #sent:empty { display: none; }
+.role { color: var(--ink); }
