@@ -140,7 +140,7 @@ function submitView() {
     <p class="muted">${t('文件只在浏览器内解析和保存。', 'Files are parsed and stored inside this browser. ')}${ready(s)
       ? html`${t('审稿时，提取出的文本会发送给你配置的模型 API：', 'For the review, the extracted text is sent to the model API you configured: ')}<b>${hostOf(s)}</b> (${s.model}).`
       : html`<a href="#/settings">${t('请先配置模型 API', 'Configure a model API first')}</a>`}</p>
-    ${agent && html`<p class="alert">${t('联网 Agent 会根据论文内容自拟搜索词，经模型服务商发送给搜索引擎。提示词要求它不写入标题、方法名和原文，但无法完全保证。高度保密的稿件请改用标准审稿。', 'The web agent writes search queries based on your paper, which reach a search engine through the model provider. It is told to leave out the title, method name and quotes, but this cannot be guaranteed. Use the standard panel for highly confidential papers.')} <a href="#/settings">${t('修改', 'Change')}</a></p>`}
+    ${agent && html`<p class="alert">${t('联网 Agent 会根据论文内容自拟搜索词，经模型服务商发送给搜索引擎。搜索词不受限制，可能包含标题、方法名等论文信息。高度保密的稿件请改用标准审稿。', 'The web agent writes search queries based on your paper, which reach a search engine through the model provider. Queries are not restricted and may include details such as the title or method name. Use the standard panel for highly confidential papers.')} <a href="#/settings">${t('修改', 'Change')}</a></p>`}
     <form id="sf" novalidate>
     ${slot('main', t('正文', 'Main paper'), '.pdf,.tex,.md,.txt', t('PDF（推荐）、LaTeX、Markdown 或纯文本。', 'PDF (recommended), LaTeX, Markdown or plain text.'), true)}
     ${slot('appendix', t('附录', 'Appendix'), '.pdf,.tex,.md,.txt', t('可选。正文 PDF 已包含附录时不用上传。', 'Optional. Skip it if the main PDF already contains the appendix.'))}

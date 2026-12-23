@@ -189,7 +189,7 @@ test('links outside the retrieved sources are reported', () => {
 test('web rules appear only for agents', () => {
   const cfg = { venue: 'V', language: 'English' }, r = { rid: 'a', persona: 0, style: 1, fields: {} };
   for (const [p, web] of [[P.reviewPrompt(cfg, r, false, 5), true], [P.metaPrompt(cfg, [r], 5), true], [P.reviewPrompt(cfg, r, false), false], [P.metaPrompt(cfg, [r]), false]]) {
-    assert.equal(/at most 5 web calls/.test(p) && /Confidentiality/.test(p), web);
+    assert.equal(/at most 5 web calls/.test(p) && /Queries: decide yourself/.test(p), web);
     assert.match(p, /Answer in this format/);
   }
 });
